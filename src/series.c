@@ -197,6 +197,19 @@ static int count_value(const Position *position, int side) {
     return value;
 }
 
+static int count_advances(const Position *position, int side) {
+    int value = 0;
+
+    for (int square = 0; square < 128; square = next_square(square)) {
+        int piece = position->board[square];
+        if (type_of(piece) != PAWN)
+            continue;
+        int advance = (relative_rank(rank_of(square), color_of(piece)) - 1) * PAWN_STEP;
+        value += color_of(piece) == side ? advance : -advance;
+    }
+    return value;
+}
+
 static int moves_to_promote(int rank) {
     return rank == 1 ? 5 : 7 - rank;
 }
@@ -234,13 +247,20 @@ static int mate_risk(const Position *position, int attacker, int moves) {
     return risk;
 }
 
+static int expected_loss(const Position *position, int side) {
+    int risk = mate_risk(position, !side, position->side == side ? position->series + 1 : position->series);
+    return (int)(RISK_LOSS / (1 + exp(-risk / 100.0)));
+}
+
 static int assess(const Position *position, int side, int attack, Purpose purpose) {
     int score = count_value(position, side) + attack * ATTACK_WEIGHT / 1000;
+    return purpose == TO_REPLY ? score : score - expected_loss(position, side);
+}
 
-    if (purpose == TO_REPLY)
-        return score;
-    int risk = mate_risk(position, !side, position->side == side ? position->series + 1 : position->series);
-    return score - (int)(RISK_LOSS / (1 + exp(-risk / 100.0)));
+void measure_series(const Position *position, int side, int *aspects) {
+    aspects[PAWNS] = count_advances(position, side);
+    aspects[MATERIAL] = count_value(position, side) - aspects[PAWNS];
+    aspects[KINGS] = expected_loss(position, !side) - expected_loss(position, side);
 }
 
 static bool is_new(uint64_t key) {

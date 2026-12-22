@@ -26,5 +26,6 @@ void start_series(int limit, int margin);
 int search_series(RootMove *roots, int width);
 void remember_series(const Line *line);
 bool recall_series(Move *move);
+void measure_series(const Position *position, int side, int *aspects);
 
 #endif

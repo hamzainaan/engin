@@ -102,6 +102,7 @@ static void print_identity(void) {
     printf("option name UCI_Elo type spin default 1500 min %d max %d\n", MIN_ELO, MAX_ELO);
     printf("option name HumanTiming type check default true\n");
     printf("option name UCI_Chess960 type check default false\n");
+    printf("option name Explain type check default false\n");
     printf("option name UCI_Variant type combo default %s", VARIANTS[STANDARD]);
     for (int i = 0; i < VARIANT_COUNT; i++)
         printf(" var %s", VARIANTS[i]);
@@ -137,6 +138,8 @@ static void set_option(const char *command) {
         options.human_timing = !strcasecmp(value, "true");
     else if (strstr(command, "name UCI_Chess960"))
         options.chess960 = !strcasecmp(value, "true");
+    else if (strstr(command, "name Explain"))
+        options.explain = !strcasecmp(value, "true");
     else if (strstr(command, "name UCI_Variant"))
         options.variant = find_variant(value);
     else if (strstr(command, "name Persona"))

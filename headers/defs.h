@@ -95,6 +95,19 @@ typedef enum {
     CRITERIA_COUNT
 } Criterion;
 
+typedef enum {
+    MATERIAL,
+    HANDS,
+    ACTIVITY,
+    PAWNS,
+    KINGS,
+    LOOSENESS,
+    CENTER,
+    CHECKS,
+    EXCHANGES,
+    ASPECT_COUNT
+} Aspect;
+
 typedef struct {
     const char *name;
     int compensation;
@@ -115,6 +128,7 @@ typedef struct {
     bool limit_strength;
     bool human_timing;
     bool chess960;
+    bool explain;
     int variant;
     const Persona *persona;
     Level level;
@@ -193,6 +207,7 @@ bool can_give_check(const Position *position);
 
 int evaluate(const Position *position, int engine_side);
 void measure_criteria(const Position *position, int side, int *criteria);
+void measure_aspects(const Position *position, int side, int *aspects);
 
 const Persona *find_persona(const char *name);
 void update_level(void);

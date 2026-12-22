@@ -63,6 +63,18 @@ static const Ease EASE[VARIANT_COUNT] = {
     [PROGRESSIVE] = {1, 0.5},
 };
 
+static const char *const ASPECT_NAMES[ASPECT_COUNT] = {
+    [MATERIAL] = "material",
+    [HANDS] = "hands",
+    [ACTIVITY] = "activity",
+    [PAWNS] = "pawns",
+    [KINGS] = "kings",
+    [LOOSENESS] = "looseness",
+    [CENTER] = "center",
+    [CHECKS] = "checks",
+    [EXCHANGES] = "exchanges",
+};
+
 static const Move NO_MOVE;
 
 static PlannedMove plan[PLAN_SIZE];
@@ -377,21 +389,29 @@ static void search_root(RootMove *roots, int count, double budget) {
     }
 }
 
-static void print_root_move(const RootMove *root, int depth, int number) {
+static void print_score(int score) {
+    if (score > MATE_IN_REACH)
+        printf(" score mate %d", (MATE_SCORE - score + 1) / 2);
+    else if (score < -MATE_IN_REACH)
+        printf(" score mate %d", -(MATE_SCORE + score) / 2);
+    else
+        printf(" score cp %d", score);
+}
+
+static void print_line(const Line *line) {
     char text[6];
 
-    printf("info depth %d multipv %d score ", depth, number);
-    if (root->score > MATE_IN_REACH)
-        printf("mate %d", (MATE_SCORE - root->score + 1) / 2);
-    else if (root->score < -MATE_IN_REACH)
-        printf("mate %d", -(MATE_SCORE + root->score) / 2);
-    else
-        printf("cp %d", root->score);
-
-    printf(" nodes %lld time %ld pv", nodes, current_time() - start_time);
-    for (int i = 0; i < root->line.length; i++)
-        printf(" %s", move_to_string(&game.position, root->line.moves[i], options.chess960, text));
+    printf(" pv");
+    for (int i = 0; i < line->length; i++)
+        printf(" %s", move_to_string(&game.position, line->moves[i], options.chess960, text));
     printf("\n");
+}
+
+static void print_root_move(const RootMove *root, int depth, int number) {
+    printf("info depth %d multipv %d", depth, number);
+    print_score(root->score);
+    printf(" nodes %lld time %ld", nodes, current_time() - start_time);
+    print_line(&root->line);
 }
 
 static double winning_chance(int score) {
@@ -404,6 +424,10 @@ static double random_mood(void) {
     return -log(-log(uniform));
 }
 
+static double preference(const RootMove *root) {
+    return level.calculation * winning_chance(root->score) + level.intuition * root->appeal;
+}
+
 static int choose_move(const RootMove *roots, int count) {
     int chosen = 0;
     double best = -INFINITY;
@@ -412,15 +436,63 @@ static int choose_move(const RootMove *roots, int count) {
         return 0;
 
     for (int i = 0; i < count; i++) {
-        double preference = level.calculation * winning_chance(roots[i].score)
-                          + level.intuition * roots[i].appeal
-                          + random_mood();
-        if (preference > best) {
-            best = preference;
+        double wish = preference(&roots[i]) + random_mood();
+        if (wish > best) {
+            best = wish;
             chosen = i;
         }
     }
     return chosen;
+}
+
+static void explain_candidates(const RootMove *roots, int count, int chosen, bool open_choice) {
+    double strongest = -INFINITY;
+    double total = 0;
+
+    for (int i = 0; i < count; i++)
+        strongest = fmax(strongest, preference(&roots[i]));
+    for (int i = 0; i < count; i++)
+        total += exp(preference(&roots[i]) - strongest);
+
+    for (int i = 0; i < count; i++) {
+        double chance = open_choice ? exp(preference(&roots[i]) - strongest) / total : i == chosen;
+        int share = (int)lround(100 * chance);
+        if (!share && i != 0 && i != chosen)
+            continue;
+        printf("info string %s share %d", i == chosen ? "choice" : "candidate", share);
+        print_score(roots[i].score);
+        print_line(&roots[i].line);
+    }
+}
+
+static Position foreseen_position(const Line *line) {
+    bool series = game.position.variant == PROGRESSIVE;
+    bool trade = captured_type(&game.position, line->moves[0]);
+    Position position = play_move(&game.position, line->moves[0]);
+
+    for (int i = 1; i < line->length && (series || (trade && captured_type(&position, line->moves[i]))); i++)
+        position = play_move(&position, line->moves[i]);
+    return position;
+}
+
+static void explain_position(const Line *line) {
+    Position position = foreseen_position(line);
+    int aspects[ASPECT_COUNT] = {0};
+
+    if (position.variant == PROGRESSIVE)
+        measure_series(&position, engine_side, aspects);
+    else
+        measure_aspects(&position, engine_side, aspects);
+
+    printf("info string view");
+    for (int i = 0; i < ASPECT_COUNT; i++)
+        printf(" %s %d", ASPECT_NAMES[i], aspects[i]);
+    printf("\n");
+}
+
+static void explain(const RootMove *roots, int count, int chosen, bool open_choice) {
+    explain_candidates(roots, count, chosen, open_choice);
+    explain_position(&roots[chosen].line);
 }
 
 static double hesitation(const RootMove *roots, int count) {
@@ -497,10 +569,14 @@ static int series_margin(void) {
     return is_opening_series() ? OPENING_MARGIN : EQUAL_MARGIN;
 }
 
+static bool is_series_start(void) {
+    return game.position.moves_left == game.position.series;
+}
+
 static int choose_series(const RootMove *roots, int count) {
     int equal = 1;
 
-    if (game.position.moves_left < game.position.series)
+    if (!is_series_start())
         return 0;
     if (options.limit_strength) {
         if (is_opening_series())
@@ -538,11 +614,13 @@ static Move decide_series(void) {
     if (!count)
         return NO_MOVE;
 
-    const Line *chosen = &roots[choose_series(roots, count)].line;
-    remember_series(chosen);
+    int chosen = choose_series(roots, count);
+    if (options.explain)
+        explain(roots, count, chosen, options.limit_strength && is_series_start());
+    remember_series(&roots[chosen].line);
     if (!stopped)
         pause_until(start_time + plan_pause(roots, count));
-    return chosen->moves[0];
+    return roots[chosen].line.moves[0];
 }
 
 static Move decide(const Limits *requested) {
@@ -584,6 +662,8 @@ static Move decide(const Limits *requested) {
     int chosen = choose_move(roots, count);
     int alternative = chosen == 0 ? 1 : 0;
 
+    if (options.explain)
+        explain(roots, count, chosen, options.limit_strength);
     forget_plan();
     remember_line(&plan[0], &roots[chosen].line);
     if (alternative < count)

@@ -36,6 +36,43 @@ static const int STYLE_VALUES[CRITERIA_COUNT] = {
     [AVOID_EXCHANGES] = 3,
 };
 
+static const Aspect ASPECT_OF[TERM_COUNT] = {
+    [UNDERMINING] = PAWNS,
+    [OPEN_LINES] = ACTIVITY,
+    [KNIGHT_OUTPOSTS] = ACTIVITY,
+    [SQUARE_VACANCY] = CENTER,
+    [BISHOP_OVER_KNIGHT] = ACTIVITY,
+    [RECAPTURING] = EXCHANGES,
+    [OFFER_SIMPLIFICATION] = EXCHANGES,
+    [KINGSIDE_PAWNS] = PAWNS,
+    [QUEENSIDE_PAWNS] = PAWNS,
+    [SIMPLIFICATION] = EXCHANGES,
+    [KING_ACTIVITY] = KINGS,
+    [CENTER_CONTROL] = CENTER,
+    [CENTER_PAWNS] = PAWNS,
+    [SEVENTH_RANK] = ACTIVITY,
+    [AVOID_EXCHANGES] = EXCHANGES,
+    [BISHOP_PAIR] = ACTIVITY,
+    [CONNECTED_PAWN] = PAWNS,
+    [DOUBLED_PAWN] = PAWNS,
+    [ISOLATED_PAWN] = PAWNS,
+    [PASSED_PAWN] = PAWNS, PAWNS, PAWNS, PAWNS, PAWNS, PAWNS,
+    [KNIGHT_MOBILITY] = ACTIVITY,
+    [ROOK_MOBILITY] = ACTIVITY,
+    [QUEEN_MOBILITY] = ACTIVITY,
+    [ATTACKED_BY_PAWN] = LOOSENESS,
+    [KING_SHIELD] = KINGS,
+    [KING_PRESSURE] = KINGS,
+    [JOINT_ATTACK] = KINGS,
+    [KING_OPEN_FILES] = KINGS,
+    [LOOSE_PIECE] = LOOSENESS,
+    [LOOSE_PAWN] = LOOSENESS,
+    [BLOCKED_PASSER] = PAWNS,
+    [CHECK_GIVEN] = CHECKS,
+    [TWO_CHECKS_GIVEN] = CHECKS,
+    [CHECK_PRESSURE] = CHECKS,
+};
+
 static bool is_pawn(const Position *position, int square, int color) {
     return on_board(square) && position->board[square] == make_piece(PAWN, color);
 }
@@ -316,10 +353,21 @@ static int chase_lone_king(const Evaluation *eval, int hunter) {
     return 30 * center_distance(prey) - 15 * (files + ranks);
 }
 
+static double placement_of(const Position *position, int square, const EvalWeights *weights, double opening) {
+    int piece = position->board[square];
+    int own_square = color_of(piece) == WHITE ? square : square ^ 0x70;
+    int index = rank_of(own_square) * 8 + file_of(own_square);
+    return blend(weights->placement[type_of(piece) - 1][index], opening);
+}
+
+static double style_of(const Evaluation *eval, int side, int criterion) {
+    int balance = eval->terms[side][criterion] - eval->terms[!side][criterion];
+    return balance * STYLE_VALUES[criterion] * options.persona->tastes[criterion] / 200.0;
+}
+
 int evaluate(const Position *position, int engine_side) {
     Evaluation eval = inspect_position(position, engine_side);
     const EvalWeights *weights = WEIGHTS[position->variant];
-    const int *tastes = options.persona->tastes;
     double opening = (double)eval.phase / FULL_PHASE;
     int side = position->side;
     double material = chase_lone_king(&eval, side) - chase_lone_king(&eval, !side);
@@ -331,12 +379,9 @@ int evaluate(const Position *position, int engine_side) {
         if (!on_board(square) || !piece)
             continue;
 
-        int color = color_of(piece);
-        int own_square = color == WHITE ? square : square ^ 0x70;
-        int index = rank_of(own_square) * 8 + file_of(own_square);
-        int sign = color == side ? 1 : -1;
+        int sign = color_of(piece) == side ? 1 : -1;
         material += sign * blend(weights->pieces[type_of(piece) - 1], opening);
-        positional += sign * blend(weights->placement[type_of(piece) - 1][index], opening);
+        positional += sign * placement_of(position, square, weights, opening);
     }
     for (int type = PAWN; type <= QUEEN; type++)
         material += (position->hand[side][type] - position->hand[!side][type]) * blend(weights->hands[type - 1], opening);
@@ -344,7 +389,36 @@ int evaluate(const Position *position, int engine_side) {
     for (int i = 0; i < TERM_COUNT; i++)
         positional += (eval.terms[side][i] - eval.terms[!side][i]) * blend(weights->terms[i], opening);
     for (int i = 0; i < CRITERIA_COUNT; i++)
-        style += (eval.terms[side][i] - eval.terms[!side][i]) * STYLE_VALUES[i] * tastes[i] / 200.0;
+        style += style_of(&eval, side, i);
 
     return (int)(material + (positional + style + weights->tempo) * options.level.knowledge / 100);
+}
+
+void measure_aspects(const Position *position, int side, int *aspects) {
+    Evaluation eval = inspect_position(position, side);
+    const EvalWeights *weights = WEIGHTS[position->variant];
+    double opening = (double)eval.phase / FULL_PHASE;
+    double knowledge = options.level.knowledge / 100.0;
+    double values[ASPECT_COUNT] = {[MATERIAL] = chase_lone_king(&eval, side) - chase_lone_king(&eval, !side)};
+
+    for (int square = 0; square < 128; square++) {
+        int piece = position->board[square];
+        if (!on_board(square) || !piece)
+            continue;
+
+        int type = type_of(piece);
+        int sign = color_of(piece) == side ? 1 : -1;
+        Aspect aspect = type == PAWN ? PAWNS : type == KING ? KINGS : ACTIVITY;
+        values[MATERIAL] += sign * blend(weights->pieces[type - 1], opening);
+        values[aspect] += sign * placement_of(position, square, weights, opening) * knowledge;
+    }
+    for (int type = PAWN; type <= QUEEN; type++)
+        values[HANDS] += (position->hand[side][type] - position->hand[!side][type]) * blend(weights->hands[type - 1], opening);
+
+    for (int i = 0; i < TERM_COUNT; i++)
+        values[ASPECT_OF[i]] += (eval.terms[side][i] - eval.terms[!side][i]) * blend(weights->terms[i], opening) * knowledge;
+    for (int i = 0; i < CRITERIA_COUNT; i++)
+        values[ASPECT_OF[i]] += style_of(&eval, side, i) * knowledge;
+    for (int i = 0; i < ASPECT_COUNT; i++)
+        aspects[i] = (int)values[i];
 }

@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define ENGINE_VERSION "1.0.0"
+
 #define MAX_PLY 64
 #define MAX_MOVES 512
 #define MAX_WIDTH 1024

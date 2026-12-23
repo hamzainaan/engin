@@ -95,7 +95,7 @@ bool stop_requested(void) {
 }
 
 static void print_identity(void) {
-    printf("id name engin\n");
+    printf("id name engin %s\n", ENGINE_VERSION);
     printf("id author Hamza Inan\n");
     printf("option name MultiPV type spin default 1 min 1 max %d\n", MAX_MULTIPV);
     printf("option name UCI_LimitStrength type check default true\n");

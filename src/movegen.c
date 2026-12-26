@@ -1,4 +1,4 @@
-#include "defs.h"
+#include "bitboard.h"
 
 #define SERIES_MATE_DEPTH 2
 
@@ -97,13 +97,15 @@ static void generate_castling(const Position *position, MoveList *list) {
 
 static void generate_drops(const Position *position, MoveList *list) {
     const uint8_t *hand = position->hand[position->side];
+    uint64_t empty = ~occupied_squares(position);
 
     for (int type = PAWN; type <= QUEEN; type++) {
         if (!hand[type])
             continue;
-        for (int square = 0; square < 128; square++) {
+        for (uint64_t squares = empty; squares; squares &= squares - 1) {
+            int square = square_of(first_index(squares));
             bool last_rank = rank_of(square) == 0 || rank_of(square) == 7;
-            if (on_board(square) && !position->board[square] && !(type == PAWN && last_rank))
+            if (!(type == PAWN && last_rank))
                 add_move(list, square, square, type, DROP);
         }
     }
@@ -112,12 +114,10 @@ static void generate_drops(const Position *position, MoveList *list) {
 static void generate_moves(const Position *position, MoveList *list) {
     list->count = 0;
 
-    for (int square = 0; square < 128; square++) {
-        int piece = position->board[square];
-        if (!on_board(square) || !piece || color_of(piece) != position->side)
-            continue;
+    for (uint64_t pieces = position->colored[position->side]; pieces; pieces &= pieces - 1) {
+        int square = square_of(first_index(pieces));
 
-        switch (type_of(piece)) {
+        switch (type_of(position->board[square])) {
             case PAWN:
                 generate_pawn_moves(position, square, list);
                 break;
@@ -145,51 +145,56 @@ static void generate_moves(const Position *position, MoveList *list) {
         generate_drops(position, list);
 }
 
-static bool is_aligned(int a, int b) {
-    int files = file_of(a) - file_of(b);
-    int ranks = rank_of(a) - rank_of(b);
-    return !files || !ranks || files == ranks || files == -ranks;
-}
+static uint64_t pinned_pieces(const Position *position, int king) {
+    int index = bit_index(king);
+    int enemy = !position->side;
+    uint64_t queens = position->typed[QUEEN];
+    uint64_t snipers = (rook_attacks(index, 0) & (position->typed[ROOK] | queens))
+                     | (bishop_attacks(index, 0) & (position->typed[BISHOP] | queens));
+    uint64_t pinned = 0;
 
-static int step_towards(int from, int to) {
-    int files = file_of(to) - file_of(from);
-    int ranks = rank_of(to) - rank_of(from);
-    return ((ranks > 0) - (ranks < 0)) * 16 + (files > 0) - (files < 0);
-}
-
-static bool is_pinned(const Position *position, int square, int king) {
-    if (!is_aligned(square, king))
-        return false;
-
-    int step = step_towards(king, square);
-    int slider = step == 1 || step == -1 || step == 16 || step == -16 ? ROOK : BISHOP;
-    int target = king + step;
-
-    while (target != square && !position->board[target])
-        target += step;
-    if (target != square)
-        return false;
-    for (target += step; on_board(target) && !position->board[target];)
-        target += step;
-    if (!on_board(target) || !is_enemy(position, target))
-        return false;
-    return type_of(position->board[target]) == slider || type_of(position->board[target]) == QUEEN;
+    for (snipers &= position->colored[enemy]; snipers; snipers &= snipers - 1) {
+        uint64_t blockers = BETWEEN[index][first_index(snipers)] & occupied_squares(position);
+        if (blockers && !(blockers & (blockers - 1)))
+            pinned |= blockers & position->colored[position->side];
+    }
+    return pinned;
 }
 
 static bool is_legal(const Position *position, Move move) {
-    Position next = play_move(position, move);
-    return !is_attacked(&next, next.king_square[position->side], !position->side);
+    int side = position->side;
+    int king = move.kind != DROP && move.from == position->king_square[side] ? move.to : position->king_square[side];
+    uint64_t removed = square_bit(move.to);
+    uint64_t occupied = occupied_squares(position);
+
+    if (move.kind == CASTLING) {
+        int wing = castling_wing(move);
+        int rook_to = wing == KINGSIDE ? move.to - 1 : move.to + 1;
+        occupied &= ~(square_bit(move.from) | square_bit(position->castling_rooks[side][wing]));
+        occupied |= square_bit(move.to) | square_bit(rook_to);
+    } else {
+        if (move.kind != DROP)
+            occupied &= ~square_bit(move.from);
+        occupied |= square_bit(move.to);
+    }
+    if (move.kind == EN_PASSANT) {
+        uint64_t captured = square_bit(move.to - forward(side));
+        removed |= captured;
+        occupied &= ~captured;
+    }
+    return !(attackers_to(position, king, !side, occupied) & ~removed);
 }
 
 void generate_safe_moves(const Position *position, MoveList *list) {
     int king = position->king_square[position->side];
     bool checked = in_check(position);
+    uint64_t pinned = pinned_pieces(position, king);
     int legal = 0;
 
     generate_moves(position, list);
     for (int i = 0; i < list->count; i++) {
         Move move = list->items[i].move;
-        bool risky = checked || (move.kind != DROP && (move.from == king || move.kind == EN_PASSANT || is_pinned(position, move.from, king)));
+        bool risky = checked || (move.kind != DROP && (move.from == king || move.kind == EN_PASSANT || pinned & square_bit(move.from)));
         if (!risky || is_legal(position, move))
             list->items[legal++] = list->items[i];
     }

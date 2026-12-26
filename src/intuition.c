@@ -1,105 +1,48 @@
 #include <stdlib.h>
 
+#include "bitboard.h"
 #include "intuition.h"
 #include "weights.h"
 #include "crazyhouse_weights.h"
 #include "three_check_weights.h"
 
-#define KING_VALUE 10000
 #define CHESS960_CASTLING_DOUBT 0.6
+
+#define PIECE_KINDS (KING + QUEEN)
+#define LINEAR_MAX_ELO 2500
 
 typedef const float (*FeatureTable)[FEATURE_COUNT][2];
 typedef const float (*SquareTable)[64];
 
 typedef struct {
+    int pieces;
     FeatureTable features;
     SquareTable squares[2][2];
 } MoveWeights;
 
+typedef struct {
+    int elo;
+    int variant;
+    double features[PIECE_KINDS][FEATURE_COUNT];
+    double squares[2][PIECE_KINDS][64];
+} TunedWeights;
+
 #define SQUARE_TABLES(table) {{table[0][0], table[0][1]}, {table[1][0], table[1][1]}}
 
 static const MoveWeights WEIGHTS[VARIANT_COUNT] = {
-    [STANDARD] = {FEATURE_WEIGHTS, SQUARE_TABLES(SQUARE_WEIGHTS)},
-    [CRAZYHOUSE] = {CRAZYHOUSE_FEATURES, SQUARE_TABLES(CRAZYHOUSE_SQUARES)},
-    [THREE_CHECK] = {THREE_CHECK_FEATURES, SQUARE_TABLES(THREE_CHECK_SQUARES)},
-    [PROGRESSIVE] = {FEATURE_WEIGHTS, SQUARE_TABLES(SQUARE_WEIGHTS)},
+    [CRAZYHOUSE] = {KING + QUEEN, CRAZYHOUSE_FEATURES, SQUARE_TABLES(CRAZYHOUSE_SQUARES)},
+    [THREE_CHECK] = {KING, THREE_CHECK_FEATURES, SQUARE_TABLES(THREE_CHECK_SQUARES)},
 };
 
-static int exchange_value(int piece) {
-    return type_of(piece) == KING ? KING_VALUE : PIECE_VALUES[type_of(piece)];
-}
+static TunedWeights tuned = {.variant = -1};
 
 static bool holds(const uint8_t *board, int square, int piece) {
     return on_board(square) && board[square] == piece;
 }
 
-static int find_stepper(const uint8_t *board, int target, const int *steps, int piece) {
-    for (int i = 0; i < 8; i++)
-        if (holds(board, target + steps[i], piece))
-            return target + steps[i];
-    return NO_SQUARE;
-}
-
-static int first_piece(const uint8_t *board, int target, int step) {
-    int square = target + step;
-    while (on_board(square) && !board[square])
-        square += step;
-    return on_board(square) ? square : NO_SQUARE;
-}
-
-static int find_cheapest_slider(const uint8_t *board, int target, int color) {
-    int cheapest = NO_SQUARE;
-
-    for (int i = 0; i < 8; i++) {
-        int square = first_piece(board, target, KING_STEPS[i]);
-        if (square == NO_SQUARE || color_of(board[square]) != color)
-            continue;
-
-        int type = type_of(board[square]);
-        bool attacks = type == QUEEN || type == (i < 4 ? ROOK : BISHOP);
-        if (attacks && (cheapest == NO_SQUARE || type < type_of(board[cheapest])))
-            cheapest = square;
-    }
-    return cheapest;
-}
-
-static int find_cheapest_attacker(const uint8_t *board, int target, int color) {
-    int behind = target - forward(color);
-    int square;
-
-    if (holds(board, behind - 1, make_piece(PAWN, color)))
-        return behind - 1;
-    if (holds(board, behind + 1, make_piece(PAWN, color)))
-        return behind + 1;
-    if ((square = find_stepper(board, target, KNIGHT_STEPS, make_piece(KNIGHT, color))) != NO_SQUARE)
-        return square;
-    if ((square = find_cheapest_slider(board, target, color)) != NO_SQUARE)
-        return square;
-    return find_stepper(board, target, KING_STEPS, make_piece(KING, color));
-}
-
-int win_exchange(uint8_t *board, int target, int color) {
-    int attacker = find_cheapest_attacker(board, target, color);
-    if (attacker == NO_SQUARE)
-        return 0;
-
-    int captured = board[target];
-    int moved = board[attacker];
-    board[target] = moved;
-    board[attacker] = EMPTY;
-    int gain = exchange_value(captured) - win_exchange(board, target, !color);
-    board[target] = captured;
-    board[attacker] = moved;
-    return max(0, gain);
-}
-
 static int material_at_risk(const Position *position, int square) {
     int color = color_of(position->board[square]);
-    if (find_cheapest_attacker(position->board, square, !color) == NO_SQUARE)
-        return 0;
-
-    Position copy = *position;
-    return win_exchange(copy.board, square, !color);
+    return exchange_gain(position, square, !color);
 }
 
 static int square_distance(int a, int b) {
@@ -108,31 +51,20 @@ static int square_distance(int a, int b) {
 
 static int count_mobility(const Position *position, int square) {
     int type = type_of(position->board[square]);
-    int first = type == BISHOP ? 4 : 0;
-    int last = type == ROOK ? 4 : 8;
-    int mobility = 0;
+    uint64_t occupied = occupied_squares(position);
 
     if (type == PAWN || type == KING)
         return 0;
-    if (type == KNIGHT) {
-        for (int i = 0; i < 8; i++)
-            mobility += on_board(square + KNIGHT_STEPS[i]) && !position->board[square + KNIGHT_STEPS[i]];
-        return mobility;
-    }
-    for (int i = first; i < last; i++)
-        for (int target = square + KING_STEPS[i]; on_board(target) && !position->board[target]; target += KING_STEPS[i])
-            mobility++;
-    return mobility;
+    return count_squares(piece_attacks(type, bit_index(square), occupied) & ~occupied);
 }
 
 IntuitionContext create_intuition(const Position *position) {
     static const int PHASE_VALUES[7] = {0, 0, 1, 1, 2, 4, 0};
     IntuitionContext context = {.position = position, .checked = in_check(position), .threatened_square = NO_SQUARE};
 
-    for (int square = 0; square < 128; square++) {
+    for (uint64_t pieces = occupied_squares(position); pieces; pieces &= pieces - 1) {
+        int square = square_of(first_index(pieces));
         int piece = position->board[square];
-        if (!on_board(square) || !piece)
-            continue;
 
         context.phase += PHASE_VALUES[type_of(piece)];
         if (color_of(piece) != position->side || type_of(piece) == KING)
@@ -151,47 +83,23 @@ IntuitionContext create_intuition(const Position *position) {
 }
 
 static int threat_value(const Position *next, int target, int attacker) {
-    int piece = next->board[target];
-    if (!on_board(target) || !piece || color_of(piece) != next->side || type_of(piece) == KING)
-        return 0;
+    int value = PIECE_VALUES[type_of(next->board[target])];
 
-    int value = PIECE_VALUES[type_of(piece)];
     if (is_attacked(next, target, next->side))
         value -= PIECE_VALUES[type_of(next->board[attacker])];
     return max(0, value);
 }
 
-static int best_slider_threat(const Position *next, int square, const int *steps) {
-    int best = 0;
-
-    for (int i = 0; i < 4; i++) {
-        int target = square + steps[i];
-        while (on_board(target) && !next->board[target])
-            target += steps[i];
-        if (on_board(target))
-            best = max(best, threat_value(next, target, square));
-    }
-    return best;
-}
-
 static int best_threat(const Position *next, int square) {
     int type = type_of(next->board[square]);
+    int index = bit_index(square);
+    uint64_t attacks = type == PAWN ? PAWN_ATTACKS[!next->side][index]
+                     : type == KING ? 0
+                     : piece_attacks(type, index, occupied_squares(next));
     int best = 0;
 
-    if (type == PAWN) {
-        int ahead = square + forward(!next->side);
-        for (int target = ahead - 1; target <= ahead + 1; target += 2)
-            if (on_board(target))
-                best = max(best, threat_value(next, target, square));
-    } else if (type == KNIGHT) {
-        for (int i = 0; i < 8; i++)
-            if (on_board(square + KNIGHT_STEPS[i]))
-                best = max(best, threat_value(next, square + KNIGHT_STEPS[i], square));
-    }
-    if (type == BISHOP || type == QUEEN)
-        best = max(best, best_slider_threat(next, square, BISHOP_STEPS));
-    if (type == ROOK || type == QUEEN)
-        best = max(best, best_slider_threat(next, square, ROOK_STEPS));
+    for (attacks &= next->colored[next->side] & ~next->typed[KING]; attacks; attacks &= attacks - 1)
+        best = max(best, threat_value(next, square_of(first_index(attacks)), square));
     return best;
 }
 
@@ -228,7 +136,7 @@ static int file_openness(const Position *position, int square, int color) {
 
 static bool offers_trade(const Position *next, int square) {
     int piece = next->board[square];
-    int attacker = find_cheapest_attacker(next->board, square, next->side);
+    int attacker = cheapest_attacker(next, square, next->side, occupied_squares(next));
     return attacker != NO_SQUARE && type_of(next->board[attacker]) == type_of(piece);
 }
 
@@ -278,7 +186,7 @@ static void view_geometry(const IntuitionContext *context, const Position *next,
 
     features[RETREAT] = progress < 0;
     features[LONG_MOVE] = type == KNIGHT || type == PAWN || type == KING ? 0 : distance;
-    features[DEFENDED_TARGET] = count_attackers(next, move.to, side) > 0;
+    features[DEFENDED_TARGET] = is_attacked(next, move.to, side);
     if (has_history)
         features[NEAR_LAST_MOVE] = 7 - square_distance(move.to, position->last_move.to);
     if (type != PAWN && type != KING)
@@ -324,6 +232,55 @@ static void view_three_check(const Position *next, int *features) {
     features[LAST_CHECK_THREAT] = next->checks_left[!side] == 1 && can_give_check(next);
 }
 
+static bool attacks_square(const uint8_t *board, int from, int target) {
+    int type = type_of(board[from]);
+    int file = file_of(target) - file_of(from);
+    int rank = rank_of(target) - rank_of(from);
+
+    if (type == PAWN)
+        return abs(file) == 1 && rank == (color_of(board[from]) == WHITE ? 1 : -1);
+    if (type == KNIGHT)
+        return abs(file * rank) == 2;
+
+    bool straight = !file || !rank;
+    bool diagonal = abs(file) == abs(rank);
+    if (type == KING || !((type != BISHOP && straight) || (type != ROOK && diagonal)))
+        return false;
+
+    int step = make_square((file > 0) - (file < 0), (rank > 0) - (rank < 0));
+    for (int square = from + step; square != target; square += step)
+        if (board[square])
+            return false;
+    return true;
+}
+
+static void view_habits(const IntuitionContext *context, const Position *next, Move move, int *features) {
+    const Position *position = context->position;
+    int side = position->side;
+    int type = moving_type(position, move);
+    int behind = move.to - forward(side);
+    Move last = position->last_move;
+    Move previous = position->previous_move;
+
+    features[LOSES_MATERIAL] = features[MATERIAL_LOSS] > 0;
+    features[WINS_MATERIAL] = features[MATERIAL_GAIN] > 0;
+    features[LEAVES_THREAT] = features[IGNORED_THREAT] > 0;
+    features[MAKES_THREAT] = features[THREAT] > 0;
+    features[FLEES_ATTACK] = type != KING && is_attacked(position, move.from, !side);
+    features[PAWN_SUPPORT] = pawn_on(next, behind - 1, side) || pawn_on(next, behind + 1, side);
+    features[KING_EVASION] = context->checked && type == KING;
+    if (is_played(previous))
+        features[NEAR_OWN_PLAN] = 7 - square_distance(move.to, previous.to);
+    if (!is_played(last))
+        return;
+
+    int target = next->board[last.to];
+    features[ATTACKS_LAST_MOVED] = last.to != move.to && target && color_of(target) != side && type_of(target) != KING
+                                && attacks_square(next->board, move.to, last.to);
+    features[BESIDE_LAST_MOVE] = square_distance(move.to, last.to) <= 1;
+    features[TAKES_LAST_MOVED] = move.to == last.to && !position->last_captured && captured_type(position, move);
+}
+
 MoveView view_move(const IntuitionContext *context, Move move) {
     const Position *position = context->position;
     int flip = position->side == WHITE ? 0 : 0x70;
@@ -345,35 +302,77 @@ MoveView view_move(const IntuitionContext *context, Move move) {
         view_drop_chess(context, move, view.features);
     if (position->variant == THREE_CHECK)
         view_three_check(&next, view.features);
+    if (!WEIGHTS[position->variant].pieces)
+        view_habits(context, &next, move, view.features);
     return view;
 }
 
-static double square_appeal(const MoveView *view, int stage, double strength) {
-    const float *base = WEIGHTS[view->variant].squares[stage][0][view->piece - 1];
-    const float *growth = WEIGHTS[view->variant].squares[stage][1][view->piece - 1];
-    int from = rank_of(view->from) * 8 + file_of(view->from);
-    int to = rank_of(view->to) * 8 + file_of(view->to);
+static void tune_linear(const MoveWeights *weights, int elo) {
+    double strength = (min(elo, LINEAR_MAX_ELO) - 1750) / 750.0;
 
-    double appeal = base[to] + strength * growth[to];
+    for (int piece = 0; piece < weights->pieces; piece++) {
+        for (int i = 0; i < FEATURE_COUNT; i++)
+            tuned.features[piece][i] = weights->features[piece][i][0] + strength * weights->features[piece][i][1];
+        for (int stage = 0; stage < 2; stage++)
+            for (int square = 0; square < 64; square++)
+                tuned.squares[stage][piece][square] = weights->squares[stage][0][piece][square]
+                                                    + strength * weights->squares[stage][1][piece][square];
+    }
+}
+
+static double blend(double low, double high, double share) {
+    return low + share * (high - low);
+}
+
+static void tune_anchored(int elo) {
+    int low = 0;
+    while (low < ANCHOR_COUNT - 2 && elo >= ANCHOR_ELOS[low + 1])
+        low++;
+    double share = (double)(elo - ANCHOR_ELOS[low]) / (ANCHOR_ELOS[low + 1] - ANCHOR_ELOS[low]);
+    share = share < 0 ? 0 : share > 1 ? 1 : share;
+
+    for (int piece = 0; piece < KING; piece++) {
+        for (int i = 0; i < FEATURE_COUNT; i++)
+            tuned.features[piece][i] = blend(FEATURE_ANCHORS[low][piece][i], FEATURE_ANCHORS[low + 1][piece][i], share);
+        for (int stage = 0; stage < 2; stage++)
+            for (int square = 0; square < 64; square++)
+                tuned.squares[stage][piece][square] = blend(SQUARE_ANCHORS[low][stage][piece][square],
+                                                            SQUARE_ANCHORS[low + 1][stage][piece][square], share);
+    }
+}
+
+static void tune_intuition(int elo, int variant) {
+    if (WEIGHTS[variant].pieces)
+        tune_linear(&WEIGHTS[variant], elo);
+    else
+        tune_anchored(elo);
+    tuned.elo = elo;
+    tuned.variant = variant;
+}
+
+static double square_appeal(const MoveView *view, int stage) {
+    const double *table = tuned.squares[stage][view->piece - 1];
+    double appeal = table[rank_of(view->to) * 8 + file_of(view->to)];
 
     if (view->piece <= KING)
-        appeal -= base[from] + strength * growth[from];
+        appeal -= table[rank_of(view->from) * 8 + file_of(view->from)];
     return appeal;
 }
 
 double intuition_score(const MoveView *view, int elo) {
-    double strength = (elo - 1750) / 750.0;
+    if (elo != tuned.elo || view->variant != tuned.variant)
+        tune_intuition(elo, view->variant);
+
     double opening = view->phase / 24.0;
-    const float (*weights)[2] = WEIGHTS[view->variant].features[view->piece - 1];
+    const double *weights = tuned.features[view->piece - 1];
     double score = 0;
 
     for (int i = 0; i < FEATURE_COUNT; i++)
-        if (view->features[i])
-            score += view->features[i] * (weights[i][0] + strength * weights[i][1]);
+        score += view->features[i] * weights[i];
 
     if (options.chess960 && view->features[CASTLE])
         score -= CHESS960_CASTLING_DOUBT;
-    score += opening * square_appeal(view, 0, strength);
-    score += (1 - opening) * square_appeal(view, 1, strength);
+    score += opening * square_appeal(view, 0);
+    score += (1 - opening) * square_appeal(view, 1);
     return score;
 }

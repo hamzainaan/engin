@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "defs.h"
+#include "bitboard.h"
 
 const int PIECE_VALUES[7] = {0, 100, 325, 325, 500, 950, 0};
 const int KNIGHT_STEPS[8] = {33, 31, 18, 14, -33, -31, -18, -14};
@@ -11,6 +11,7 @@ const int BISHOP_STEPS[4] = {15, 17, -15, -17};
 const int KING_STEPS[8] = {1, -1, 16, -16, 15, 17, -15, -17};
 
 #define MAX_IN_HAND 32
+#define KING_VALUE 10000
 
 static const char PIECE_LETTERS[] = ".PNBRQK..pnbrqk";
 
@@ -35,6 +36,8 @@ void seed_random(uint64_t seed) {
 }
 
 void init_keys(void) {
+    init_bitboards();
+
     for (int piece = 0; piece < 16; piece++)
         for (int square = 0; square < 128; square++)
             piece_keys[piece][square] = random_number();
@@ -60,78 +63,61 @@ void init_keys(void) {
         series_keys[count] = random_number();
 }
 
-static bool has_piece(const Position *position, int square, int piece) {
-    return on_board(square) && position->board[square] == piece;
-}
-
-static int count_sliders(const Position *position, int square, const int *steps, int slider, int queen) {
-    int count = 0;
-
-    for (int i = 0; i < 4; i++) {
-        int target = square + steps[i];
-        while (on_board(target) && !position->board[target])
-            target += steps[i];
-        if (on_board(target))
-            count += position->board[target] == slider || position->board[target] == queen;
-    }
-    return count;
-}
-
-static bool are_neighbours(int a, int b) {
-    int files = file_of(a) - file_of(b);
-    int ranks = rank_of(a) - rank_of(b);
-    return a != b && files >= -1 && files <= 1 && ranks >= -1 && ranks <= 1;
-}
-
 int count_attackers(const Position *position, int square, int color) {
-    int pawn = make_piece(PAWN, color);
-    int knight = make_piece(KNIGHT, color);
-    int queen = make_piece(QUEEN, color);
-    int pawn_origin = square - forward(color);
-    int count = 0;
-
-    count += has_piece(position, pawn_origin - 1, pawn);
-    count += has_piece(position, pawn_origin + 1, pawn);
-    count += are_neighbours(position->king_square[color], square);
-    for (int i = 0; i < 8; i++)
-        count += has_piece(position, square + KNIGHT_STEPS[i], knight);
-
-    count += count_sliders(position, square, ROOK_STEPS, make_piece(ROOK, color), queen);
-    count += count_sliders(position, square, BISHOP_STEPS, make_piece(BISHOP, color), queen);
-    return count;
-}
-
-static bool meets_slider(const Position *position, int square, const int *steps, int slider, int queen) {
-    for (int i = 0; i < 4; i++) {
-        int target = square + steps[i];
-        while (on_board(target) && !position->board[target])
-            target += steps[i];
-        if (on_board(target) && (position->board[target] == slider || position->board[target] == queen))
-            return true;
-    }
-    return false;
+    return count_squares(attackers_to(position, square, color, occupied_squares(position)));
 }
 
 bool is_attacked(const Position *position, int square, int color) {
-    int pawn_origin = square - forward(color);
-    int queen = make_piece(QUEEN, color);
-
-    if (has_piece(position, pawn_origin - 1, make_piece(PAWN, color)))
-        return true;
-    if (has_piece(position, pawn_origin + 1, make_piece(PAWN, color)))
-        return true;
-    if (are_neighbours(position->king_square[color], square))
-        return true;
-    for (int i = 0; i < 8; i++)
-        if (has_piece(position, square + KNIGHT_STEPS[i], make_piece(KNIGHT, color)))
-            return true;
-    return meets_slider(position, square, ROOK_STEPS, make_piece(ROOK, color), queen)
-        || meets_slider(position, square, BISHOP_STEPS, make_piece(BISHOP, color), queen);
+    return attackers_to(position, square, color, occupied_squares(position));
 }
 
 bool in_check(const Position *position) {
     int side = position->side;
     return is_attacked(position, position->king_square[side], !side);
+}
+
+static int first_in_direction(int target, uint64_t pieces) {
+    if (!(pieces & (pieces - 1)))
+        return square_of(first_index(pieces));
+
+    for (int i = 0; i < 8; i++)
+        for (int square = target + KING_STEPS[i]; on_board(square); square += KING_STEPS[i])
+            if (pieces & square_bit(square))
+                return square;
+    return NO_SQUARE;
+}
+
+int cheapest_attacker(const Position *position, int square, int color, uint64_t occupied) {
+    uint64_t attackers = attackers_to(position, square, color, occupied);
+
+    if (!attackers)
+        return NO_SQUARE;
+    for (int type = PAWN; type <= QUEEN; type++) {
+        uint64_t pieces = attackers & position->typed[type];
+        if (!pieces)
+            continue;
+        return type < BISHOP ? square_of(first_index(pieces)) : first_in_direction(square, pieces);
+    }
+    return square_of(first_index(attackers));
+}
+
+static int exchange_value(int type) {
+    return type == KING ? KING_VALUE : PIECE_VALUES[type];
+}
+
+static int swap_off(const Position *position, int square, int color, uint64_t occupied, int victim) {
+    int attacker = cheapest_attacker(position, square, color, occupied);
+
+    if (attacker == NO_SQUARE)
+        return 0;
+    int moved = exchange_value(type_of(position->board[attacker]));
+    int reply = swap_off(position, square, !color, occupied & ~square_bit(attacker), moved);
+    return max(0, victim - reply);
+}
+
+int exchange_gain(const Position *position, int square, int color) {
+    int victim = exchange_value(type_of(position->board[square]));
+    return swap_off(position, square, color, occupied_squares(position), victim);
 }
 
 int captured_type(const Position *position, Move move) {
@@ -165,10 +151,16 @@ static int lost_rights(const Position *position, int square) {
 static void put_piece(Position *position, int square, int piece) {
     int removed = position->board[square];
 
-    if (removed)
+    if (removed) {
         position->key ^= piece_keys[removed][square];
-    if (piece)
+        position->colored[color_of(removed)] ^= square_bit(square);
+        position->typed[type_of(removed)] ^= square_bit(square);
+    }
+    if (piece) {
         position->key ^= piece_keys[piece][square];
+        position->colored[color_of(piece)] ^= square_bit(square);
+        position->typed[type_of(piece)] ^= square_bit(square);
+    }
     position->board[square] = piece;
 }
 

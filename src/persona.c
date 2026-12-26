@@ -3,14 +3,19 @@
 
 #include "defs.h"
 
-#define LEVEL_GAP 500
-#define LEVEL_COUNT 4
+#define LEVEL_COUNT 5
 
-static const Level LEVELS[LEVEL_COUNT] = {
-    {.budget = 5, .calculation = 6.5, .intuition = 0.8, .capture_depth = 2, .knowledge = 30},
-    {.budget = 8, .calculation = 16, .intuition = 0.8, .capture_depth = 5, .knowledge = 55},
-    {.budget = 11.7, .calculation = 71, .intuition = 0.8, .capture_depth = 7, .knowledge = 77},
-    {.budget = 15, .calculation = 200, .intuition = 0.8, .capture_depth = 10, .knowledge = 100},
+typedef struct {
+    int elo;
+    Level level;
+} LevelAnchor;
+
+static const LevelAnchor LEVELS[LEVEL_COUNT] = {
+    {1000, {.budget = 5, .calculation = 6.9, .intuition = 0.8, .capture_depth = 2, .knowledge = 30}},
+    {1500, {.budget = 8, .calculation = 12, .intuition = 0.8, .capture_depth = 5, .knowledge = 55}},
+    {2000, {.budget = 11, .calculation = 35, .intuition = 0.8, .capture_depth = 7, .knowledge = 77}},
+    {2500, {.budget = 14, .calculation = 70, .intuition = 0.8, .capture_depth = 10, .knowledge = 100}},
+    {2800, {.budget = 19, .calculation = 600, .intuition = 0.8, .capture_depth = 12, .knowledge = 100}},
 };
 
 const Persona PERSONAS[] = {
@@ -122,11 +127,15 @@ static double between(double low, double high, double progress) {
 }
 
 void update_level(void) {
-    int climb = options.elo + options.persona->compensation - MIN_ELO;
-    int step = min(climb / LEVEL_GAP, LEVEL_COUNT - 2);
-    double progress = (double)climb / LEVEL_GAP - step;
-    const Level *low = &LEVELS[step];
-    const Level *high = &LEVELS[step + 1];
+    int elo = max(MIN_ELO, min(options.elo + options.persona->compensation, MAX_ELO));
+    int step = 0;
+
+    while (step < LEVEL_COUNT - 2 && elo >= LEVELS[step + 1].elo)
+        step++;
+
+    const Level *low = &LEVELS[step].level;
+    const Level *high = &LEVELS[step + 1].level;
+    double progress = (double)(elo - LEVELS[step].elo) / (LEVELS[step + 1].elo - LEVELS[step].elo);
 
     options.level = (Level){
         .budget = between(low->budget, high->budget, progress),

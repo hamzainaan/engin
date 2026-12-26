@@ -41,6 +41,17 @@ enum {
     NEAR_OWN_KING,
     SECOND_CHECK,
     LAST_CHECK_THREAT,
+    LOSES_MATERIAL,
+    WINS_MATERIAL,
+    LEAVES_THREAT,
+    MAKES_THREAT,
+    NEAR_OWN_PLAN,
+    ATTACKS_LAST_MOVED,
+    FLEES_ATTACK,
+    PAWN_SUPPORT,
+    KING_EVASION,
+    BESIDE_LAST_MOVE,
+    TAKES_LAST_MOVED,
     FEATURE_COUNT
 };
 
@@ -65,6 +76,5 @@ typedef struct {
 IntuitionContext create_intuition(const Position *position);
 MoveView view_move(const IntuitionContext *context, Move move);
 double intuition_score(const MoveView *view, int elo);
-int win_exchange(uint8_t *board, int target, int color);
 
 #endif

@@ -9,6 +9,9 @@
 #include <unistd.h>
 
 #include "defs.h"
+#include "table.h"
+
+#define HARD_TIME_FACTOR 3
 
 #define MAX_WAITING 16
 
@@ -99,6 +102,7 @@ static void print_identity(void) {
     printf("id author Hamza Inan\n");
     printf("option name MultiPV type spin default 1 min 1 max %d\n", MAX_MULTIPV);
     printf("option name UCI_LimitStrength type check default true\n");
+    printf("option name Hash type spin default %d min 1 max %d\n", DEFAULT_HASH, MAX_HASH);
     printf("option name UCI_Elo type spin default 1500 min %d max %d\n", MIN_ELO, MAX_ELO);
     printf("option name HumanTiming type check default true\n");
     printf("option name UCI_Chess960 type check default false\n");
@@ -130,6 +134,8 @@ static void set_option(const char *command) {
 
     if (strstr(command, "name MultiPV"))
         options.multipv = clamp(atoi(value), 1, MAX_MULTIPV);
+    else if (strstr(command, "name Hash"))
+        table_resize(clamp(atoi(value), 1, MAX_HASH));
     else if (strstr(command, "name UCI_LimitStrength"))
         options.limit_strength = !strcasecmp(value, "true");
     else if (strstr(command, "name UCI_Elo"))
@@ -146,6 +152,7 @@ static void set_option(const char *command) {
         options.persona = find_persona(value);
 
     update_level();
+    table_clear();
 }
 
 static void start_game(const char *fen) {
@@ -157,6 +164,7 @@ static void start_game(const char *fen) {
 static void start_new_match(void) {
     initial_time = 0;
     forget_plan();
+    table_clear();
 }
 
 static bool find_move(const char *text, bool chess960, Move *found) {
@@ -220,6 +228,20 @@ static long time_for_move(const char *command) {
     return max(1, min(share, remaining / 2));
 }
 
+static void limit_time(const char *command, Limits *limits) {
+    bool white = game.position.side == WHITE;
+    int remaining = number_after(command, white ? " wtime " : " btime ");
+    long share = time_for_move(command);
+
+    limits->time = share;
+    limits->soft_time = share / 2;
+    bool fixed = !share || number_after(command, " movetime ");
+    if (fixed || options.limit_strength || game.position.variant == PROGRESSIVE)
+        return;
+    limits->soft_time = share * 3 / 4;
+    limits->time = max(1, min(share * HARD_TIME_FACTOR, remaining / 4));
+}
+
 static Clock read_clock(const char *command) {
     bool white = game.position.side == WHITE;
     Clock clock = {
@@ -239,8 +261,8 @@ static void start_thinking(const char *command) {
         .clock = read_clock(command),
         .depth = number_after(command, " depth "),
         .nodes = number_after(command, " nodes "),
-        .time = time_for_move(command),
     };
+    limit_time(command, &limits);
     think(&limits);
 }
 

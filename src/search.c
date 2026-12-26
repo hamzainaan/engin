@@ -5,14 +5,17 @@
 
 #include "intuition.h"
 #include "search.h"
+#include "table.h"
 
 #define MATE_IN_REACH (MATE_SCORE - MAX_PLY)
 #define PLAN_SIZE 2
 #define PLAN_APPEAL 1.0
 #define STEP_COST 0.5
 #define MAX_COST 5.0
-#define FORCING_COST 1.5
-#define MAX_REDUCTION 3.2
+#define FORCING_COST 0.7
+#define MAX_REDUCTION 5.0
+#define LATE_REDUCTION 0.4
+#define PRUNING_MARGIN 15
 #define ROOT_MARGIN 500
 #define HOPELESS_GAP 6500
 #define STYLE_SCALE 15
@@ -21,8 +24,8 @@
 #define BUDGET_STEP 2.0
 #define LOST_BUDGET 3.0
 #define LOST_CALCULATION 0.7
-#define MATING_BUDGET 9.0
-#define MATING_CALCULATION 200.0
+#define MATING_BUDGET 14.0
+#define MATING_CALCULATION 2000.0
 #define ENDLESS_BUDGET 60.0
 #define FIRST_WIDTH 8
 #define WIDTH_GROWTH 0.55
@@ -33,6 +36,7 @@
 #define OPENING_SERIES 3
 #define OPENING_MARGIN 80
 #define OPENING_CALCULATION 15.0
+#define FULL_CAPTURE_DEPTH 16
 
 typedef struct {
     Move move;
@@ -58,8 +62,8 @@ typedef struct {
 
 static const Ease EASE[VARIANT_COUNT] = {
     [STANDARD] = {1, 1},
-    [CRAZYHOUSE] = {0.5, 0.35},
-    [THREE_CHECK] = {0.4, 0.35},
+    [CRAZYHOUSE] = {0.5, 0.45},
+    [THREE_CHECK] = {0.4, 0.45},
     [PROGRESSIVE] = {1, 0.5},
 };
 
@@ -84,6 +88,7 @@ static long start_time;
 static long long nodes;
 static Level level;
 static bool can_stop;
+static int table_side;
 
 int engine_side;
 bool stopped;
@@ -146,12 +151,13 @@ static void price_candidates(CandidateList *list) {
 
 static void list_candidates(const IntuitionContext *context, CandidateList *list) {
     MoveList legal;
+    int elo = options.limit_strength ? options.elo : MAX_ELO;
 
     generate_legal_moves(context->position, &legal);
     for (int i = 0; i < legal.count; i++) {
         MoveView view = view_move(context, legal.items[i].move);
         list->moves[i].move = legal.items[i].move;
-        list->moves[i].appeal = intuition_score(&view, options.elo);
+        list->moves[i].appeal = intuition_score(&view, elo);
         list->moves[i].forcing = view.features[MATERIAL_GAIN] > 0 || view.features[SAFE_CHECK]
                               || (view.variant == THREE_CHECK && view.features[UNSAFE_CHECK]);
     }
@@ -181,7 +187,7 @@ static void list_captures(const Position *position, MoveList *list) {
             continue;
 
         Position next = play_move(position, move);
-        int gain = PIECE_VALUES[captured] - win_exchange(next.board, move.to, next.side);
+        int gain = PIECE_VALUES[captured] - exchange_gain(&next, move.to, next.side);
         if (gain < 0)
             continue;
 
@@ -252,6 +258,47 @@ static void update_line(Line *line, Move move, const Line *continuation) {
     line->length = continuation->length + 1;
 }
 
+static int score_to_table(int score, int ply) {
+    if (score > MATE_IN_REACH)
+        return score + ply;
+    return score < -MATE_IN_REACH ? score - ply : score;
+}
+
+static int score_from_table(int score, int ply) {
+    if (score > MATE_IN_REACH)
+        return score - ply;
+    return score < -MATE_IN_REACH ? score + ply : score;
+}
+
+static bool settles(int bound, int score, int alpha, int beta) {
+    if (bound == LOWER_BOUND)
+        return score >= beta;
+    if (bound == UPPER_BOUND)
+        return score <= alpha;
+    return true;
+}
+
+static void remember_candidates(uint64_t key, const CandidateList *list, int worst_threat) {
+    Policy *policy = policy_slot(key);
+
+    if (!policy || list->count > CACHED_MOVES)
+        return;
+    policy->key = key;
+    policy->worst_threat = worst_threat;
+    policy->count = list->count;
+    for (int i = 0; i < list->count; i++)
+        policy->moves[i] = (CachedMove){list->moves[i].move, list->moves[i].cost, list->moves[i].forcing};
+}
+
+static void recall_candidates(const Policy *policy, CandidateList *list) {
+    list->count = policy->count;
+    for (int i = 0; i < list->count; i++) {
+        list->moves[i].move = policy->moves[i].move;
+        list->moves[i].cost = policy->moves[i].cost;
+        list->moves[i].forcing = policy->moves[i].forcing;
+    }
+}
+
 static int search(const Position *position, int alpha, int beta, double budget, int ply, Line *line) {
     line->length = 0;
     game.keys[game.length + ply] = position->key;
@@ -264,20 +311,40 @@ static int search(const Position *position, int alpha, int beta, double budget, 
 
     count_node();
 
-    IntuitionContext context = create_intuition(position);
-    int calm_score = evaluate(position, engine_side) - context.worst_threat;
-    if (!checked && calm_score >= beta)
+    uint64_t key = table_key(position);
+    const Entry *entry = table_probe(key);
+    Move remembered = entry ? entry->move : NO_MOVE;
+    if (entry && beta - alpha == 1 && entry->budget >= budget) {
+        int score = score_from_table(entry->score, ply);
+        if (settles(entry->bound, score, alpha, beta))
+            return score;
+    }
+
+    uint64_t cache_key = policy_key(position);
+    const Policy *policy = policy_probe(cache_key);
+    IntuitionContext context;
+    if (!policy)
+        context = create_intuition(position);
+    int worst_threat = policy ? policy->worst_threat : context.worst_threat;
+    int calm_score = evaluate(position, engine_side) - worst_threat;
+    int safe_score = calm_score - (int)(PRUNING_MARGIN * budget);
+    if (!checked && safe_score >= beta)
         return calm_score;
 
     CandidateList list;
     Candidate *candidates = list.moves;
-    list_candidates(&context, &list);
-    if (!list.count)
-        return checked ? -MATE_SCORE + ply : 0;
+    if (policy) {
+        recall_candidates(policy, &list);
+    } else {
+        list_candidates(&context, &list);
+        if (!list.count)
+            return checked ? -MATE_SCORE + ply : 0;
+        price_candidates(&list);
+        sort_candidates(&list);
+        remember_candidates(cache_key, &list, worst_threat);
+    }
 
-    price_candidates(&list);
-    sort_candidates(&list);
-
+    int original_alpha = alpha;
     double cheapest = candidates[0].cost;
     int considered = 1;
     while (considered < list.count && (checked || candidates[considered].cost <= budget))
@@ -285,18 +352,19 @@ static int search(const Position *position, int alpha, int beta, double budget, 
 
     int best_score = -INFINITE_SCORE;
     if (considered < list.count) {
-        best_score = calm_score;
+        best_score = safe_score;
         alpha = max(alpha, best_score);
     }
     if (ply < best_line.length)
         bring_forward(candidates, considered, best_line.moves[ply]);
+    bring_forward(candidates, considered, remembered);
 
     for (int i = 0; i < considered; i++) {
         Line continuation;
         Move move = candidates[i].move;
         Position next = play_move(position, move);
         int score = alpha + 1;
-        double reduction = fmin(candidates[i].cost, MAX_REDUCTION);
+        double reduction = fmin(candidates[i].cost, MAX_REDUCTION) + LATE_REDUCTION * log(1 + i);
 
         if (i > 0)
             score = -search(&next, -alpha - 1, -alpha, budget - reduction, ply + 1, &continuation);
@@ -313,6 +381,10 @@ static int search(const Position *position, int alpha, int beta, double budget, 
         if (alpha >= beta)
             break;
     }
+
+    int bound = best_score >= beta ? LOWER_BOUND : best_score > original_alpha ? EXACT_BOUND : UPPER_BOUND;
+    Move best_move = line->length ? line->moves[0] : NO_MOVE;
+    table_store(key, best_move, budget, score_to_table(best_score, ply), bound);
     return best_score;
 }
 
@@ -414,8 +486,14 @@ static void print_root_move(const RootMove *root, int depth, int number) {
     print_line(&root->line);
 }
 
+static double progress_towards_mate(int score) {
+    double distance = (double)(MATE_SCORE - abs(score)) / MAX_PLY;
+    return score > 0 ? 1 - distance : distance - 1;
+}
+
 static double winning_chance(int score) {
-    double progress = max(-MAX_PROGRESS, min(score, MAX_PROGRESS)) / PROGRESS_SCALE;
+    double progress = abs(score) > MATE_IN_REACH ? progress_towards_mate(score)
+                                                 : max(-MAX_PROGRESS, min(score, MAX_PROGRESS)) / PROGRESS_SCALE;
     return 1 / (1 + exp(-score / 272.0)) + progress;
 }
 
@@ -544,6 +622,8 @@ static Level level_under_pressure(void) {
     pressed.calculation *= 1 - LOST_CALCULATION * stress;
     pressed.budget *= EASE[game.position.variant].budget;
     pressed.calculation *= EASE[game.position.variant].calculation;
+    if (!options.limit_strength)
+        pressed.capture_depth = FULL_CAPTURE_DEPTH;
     if (is_lone_king(&game.position, !game.position.side)) {
         pressed.budget = fmax(pressed.budget, MATING_BUDGET);
         pressed.calculation = fmax(pressed.calculation, MATING_CALCULATION);
@@ -557,8 +637,8 @@ static void print_root_moves(const RootMove *roots, int count, int depth) {
 }
 
 static bool out_of_patience(int depth) {
-    bool half_time_used = limits.time && current_time() - start_time > limits.time / 2;
-    return stopped || half_time_used || (limits.depth && depth >= limits.depth);
+    bool soft_limit_passed = limits.time && current_time() - start_time > limits.soft_time;
+    return stopped || soft_limit_passed || (limits.depth && depth >= limits.depth);
 }
 
 static bool is_opening_series(void) {
@@ -633,6 +713,11 @@ static Move decide(const Limits *requested) {
     can_stop = false;
     stopped = false;
     best_line.length = 0;
+
+    table_prepare();
+    if (table_side != engine_side)
+        table_clear();
+    table_side = engine_side;
 
     level = level_under_pressure();
     if (game.position.variant == PROGRESSIVE)

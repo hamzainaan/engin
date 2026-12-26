@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define ENGINE_VERSION "1.0.0"
+#define ENGINE_VERSION "2.0.0"
 
 #define MAX_PLY 64
 #define MAX_MOVES 512
@@ -18,7 +18,7 @@
 #define CHECKS_TO_WIN 3
 
 #define MIN_ELO 1000
-#define MAX_ELO 2500
+#define MAX_ELO 2800
 #define MAX_MULTIPV 32
 
 enum { WHITE, BLACK };
@@ -70,6 +70,8 @@ typedef struct {
     Move last_move;
     Move previous_move;
     uint64_t key;
+    uint64_t colored[2];
+    uint64_t typed[KING + 1];
 } Position;
 
 typedef struct {
@@ -154,6 +156,7 @@ typedef struct {
     int depth;
     int nodes;
     long time;
+    long soft_time;
     bool infinite;
     Clock clock;
 } Limits;
@@ -197,6 +200,8 @@ Position play_move(const Position *position, Move move);
 int count_attackers(const Position *position, int square, int color);
 bool is_attacked(const Position *position, int square, int color);
 bool in_check(const Position *position);
+int cheapest_attacker(const Position *position, int square, int color, uint64_t occupied);
+int exchange_gain(const Position *position, int square, int color);
 int captured_type(const Position *position, Move move);
 int moving_type(const Position *position, Move move);
 int center_distance(int square);

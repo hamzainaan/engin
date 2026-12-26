@@ -19,7 +19,7 @@
 #define ROOT_MARGIN 500
 #define HOPELESS_GAP 6500
 #define STYLE_SCALE 15
-#define MAX_PROGRESS 3000
+#define MAX_PROGRESS 2500
 #define PROGRESS_SCALE 3000.0
 #define BUDGET_STEP 2.0
 #define LOST_BUDGET 3.0
@@ -328,7 +328,8 @@ static int search(const Position *position, int alpha, int beta, double budget, 
     int worst_threat = policy ? policy->worst_threat : context.worst_threat;
     int calm_score = evaluate(position, engine_side) - worst_threat;
     int safe_score = calm_score - (int)(PRUNING_MARGIN * budget);
-    if (!checked && safe_score >= beta)
+    bool mate_expected = beta < -MATE_IN_REACH;
+    if (!checked && !mate_expected && safe_score >= beta)
         return calm_score;
 
     CandidateList list;
@@ -487,7 +488,7 @@ static void print_root_move(const RootMove *root, int depth, int number) {
 }
 
 static double progress_towards_mate(int score) {
-    double distance = (double)(MATE_SCORE - abs(score)) / MAX_PLY;
+    double distance = (double)(MATE_SCORE - abs(score)) / (2 * MAX_PLY);
     return score > 0 ? 1 - distance : distance - 1;
 }
 
